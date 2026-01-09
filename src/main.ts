@@ -6,6 +6,7 @@ import {
   stat,
   type DirEntry,
 } from "@tauri-apps/plugin-fs";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { qs, qsa } from "./lib/dom";
 import { formatSettingsSummary, jobStateLabel } from "./lib/format";
@@ -25,6 +26,11 @@ type JobState =
 let jobPollTimer: number | null = null;
 
 const isWindows = () => /windows/i.test(navigator.userAgent);
+
+const preferredPrinterKey = "printstacker.preferredPrinter";
+const getPreferredPrinter = () => window.localStorage.getItem(preferredPrinterKey) ?? "";
+const setPreferredPrinter = (printer: string) =>
+  window.localStorage.setItem(preferredPrinterKey, printer);
 
 const normalizeJobState = (value: string): JobState => {
   switch (value) {
@@ -817,17 +823,27 @@ const loadPrinters = async () => {
       return;
     }
 
+    const preferred = getPreferredPrinter();
     const sorted = [...printers].sort((a, b) => {
       if (a.isDefault) return -1;
       if (b.isDefault) return 1;
       return a.name.localeCompare(b.name);
     });
 
+    const preferredExists = preferred && sorted.some((p) => p.name === preferred);
+    const selection =
+      (preferredExists ? preferred : "") ||
+      (sorted.find((p) => p.isDefault)?.name ?? "") ||
+      (sorted[0]?.name ?? "");
+
     for (const printer of sorted) {
       const option = document.createElement("option");
-      option.textContent = printer.name + (printer.isDefault ? "（默认）" : "");
+      const tags: string[] = [];
+      if (printer.isDefault) tags.push("系统默认");
+      if (preferred && printer.name === preferred) tags.push("本应用默认");
+      option.textContent = printer.name + (tags.length ? `（${tags.join("，")}）` : "");
       option.value = printer.name;
-      if (printer.isDefault) option.selected = true;
+      if (printer.name === selection) option.selected = true;
       select.appendChild(option);
     }
   } catch (error) {
@@ -846,7 +862,37 @@ const loadPrinters = async () => {
 
 const setupPrinterActions = () => {
   const refresh = qs<HTMLButtonElement>("#refresh-printers");
+  const repair = qs<HTMLButtonElement>("#repair-cups");
+  const setDefault = qs<HTMLButtonElement>("#set-default-printer");
+  const select = qs<HTMLSelectElement>("#printer");
   refresh?.addEventListener("click", () => {
     loadPrinters();
+  });
+
+  repair?.addEventListener("click", async () => {
+    try {
+      await invoke("repair_print_system");
+      await loadPrinters();
+      window.alert("打印服务已启动（或已在运行）。");
+    } catch (error) {
+      console.warn("修复打印服务失败:", error);
+      try {
+        await openUrl("x-apple.systempreferences:com.apple.preference.printers");
+      } catch (openError) {
+        console.warn("打开打印机设置失败:", openError);
+        window.alert(`${formatError(error)}\n\n也可以打开：系统设置 → 打印机与扫描仪`);
+      }
+    }
+  });
+
+  setDefault?.addEventListener("click", async () => {
+    const printer = select?.value ?? "";
+    if (!printer) {
+      window.alert("请先选择一个打印机");
+      return;
+    }
+    setPreferredPrinter(printer);
+    await loadPrinters();
+    window.alert(`已设为本应用默认打印机：${printer}`);
   });
 };

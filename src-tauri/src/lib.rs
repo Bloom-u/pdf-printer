@@ -22,95 +22,137 @@ struct PrintSettings {
     range: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+fn cups_is_running() -> Result<bool, String> {
+    let output = Command::new("launchctl")
+        .args(["print", "system/org.cups.cupsd"])
+        .output()
+        .map_err(|e| format!("无法读取打印服务状态: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    if stdout.contains("state = running") {
+        return Ok(true);
+    }
+    if stdout.contains("state = not running") {
+        return Ok(false);
+    }
+
+    let output = Command::new("lpstat")
+        .arg("-r")
+        .output()
+        .map_err(|e| format!("无法读取打印服务状态: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    let combined = format!("{} {}", stdout, stderr);
+    if combined.contains("scheduler is running") || combined.contains("调度程序正在运行") {
+        return Ok(true);
+    }
+    if combined.contains("scheduler is not running")
+        || combined.contains("scheduler not running")
+        || combined.contains("调度程序没有运行")
+    {
+        return Ok(false);
+    }
+
+    Ok(false)
+}
+
+#[tauri::command]
+fn repair_print_system() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if cups_is_running()? {
+            return Ok(());
+        }
+
+        let script = "do shell script \"launchctl kickstart -k system/org.cups.cupsd\" with administrator privileges";
+        let output = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("无法请求启动打印服务: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                "启动打印服务失败".to_string()
+            } else {
+                format!("启动打印服务失败: {}", detail)
+            });
+        }
+
+        for _ in 0..12 {
+            if cups_is_running()? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+
+        Err("已尝试启动 CUPS，但仍未运行。请在系统设置里检查“打印机与扫描仪”，或重启系统后重试。".to_string())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    Err("暂不支持该系统的打印服务修复".to_string())
+}
+
+#[tauri::command]
+fn set_default_printer(printer: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let printer = printer.trim();
+        if printer.is_empty() {
+            return Err("请选择要设为默认的打印机".to_string());
+        }
+        if !cups_is_running()? {
+            return Err("CUPS 未启动，请先点击“修复打印服务”后再设置默认打印机".to_string());
+        }
+        let output = Command::new("lpoptions")
+            .args(["-d", printer])
+            .env("LANG", "C")
+            .output()
+            .map_err(|e| format!("无法设置默认打印机: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "设置默认打印机失败".to_string()
+            } else {
+                format!("设置默认打印机失败: {}", stderr)
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    Err("暂不支持该系统的默认打印机设置".to_string())
+}
+
 #[tauri::command]
 fn list_printers() -> Result<Vec<PrinterInfo>, String> {
     #[cfg(target_os = "macos")]
     {
-        let default_output = Command::new("lpstat")
-            .arg("-d")
-            .env("LANG", "C")
-            .output()
-            .map_err(|e| format!("无法读取默认打印机: {}", e))?;
-        let default_stdout = String::from_utf8_lossy(&default_output.stdout);
-        let default_name = default_stdout
-            .split(':')
-            .nth(1)
-            .map(|s| s.trim().to_string());
+        use objc2_app_kit::{NSPrintInfo, NSPrinter};
 
-        let mut printers = Vec::new();
-
-        let output = Command::new("lpstat")
-            .arg("-p")
-            .env("LANG", "C")
-            .output()
-            .map_err(|e| format!("无法读取打印机列表: {}", e))?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Some(rest) = line.strip_prefix("printer ") {
-                    let name = rest.split_whitespace().next().unwrap_or("").to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let is_default = default_name
-                        .as_ref()
-                        .map(|def| def == &name)
-                        .unwrap_or(false);
-                    printers.push(PrinterInfo { name, is_default });
-                }
-            }
-        }
+        let default_name = NSPrintInfo::defaultPrinter().map(|p| p.name().to_string());
+        let names = NSPrinter::printerNames();
+        let printers: Vec<PrinterInfo> = names
+            .iter()
+            .map(|name| {
+                let name = name.to_string();
+                let is_default = default_name
+                    .as_ref()
+                    .map(|def| def == &name)
+                    .unwrap_or(false);
+                PrinterInfo { name, is_default }
+            })
+            .collect();
 
         if printers.is_empty() {
-            let output = Command::new("lpstat")
-                .arg("-e")
-                .env("LANG", "C")
-                .output()
-                .map_err(|e| format!("无法读取打印机列表: {}", e))?;
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let name = line.trim().to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let is_default = default_name
-                        .as_ref()
-                        .map(|def| def == &name)
-                        .unwrap_or(false);
-                    printers.push(PrinterInfo { name, is_default });
-                }
-            }
+            return Err(
+                "未检测到可用打印机。请在系统设置 → 打印机与扫描仪中添加打印机后重试。"
+                    .to_string(),
+            );
         }
 
-        if printers.is_empty() {
-            let output = Command::new("system_profiler")
-                .args(["-detailLevel", "mini", "SPPrintersDataType"])
-                .env("LANG", "C")
-                .output()
-                .map_err(|e| format!("无法读取打印机列表: {}", e))?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("Name:") {
-                    let name = rest.trim().to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let is_default = default_name
-                        .as_ref()
-                        .map(|def| def == &name)
-                        .unwrap_or(false);
-                    printers.push(PrinterInfo { name, is_default });
-                }
-            }
-        }
-
-        if printers.is_empty() {
-            return Err("无法读取系统打印机。请确认 CUPS 正常运行，或在系统设置中添加打印机后重试。".to_string());
-        }
-
-        return Ok(printers);
+        Ok(printers)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -836,6 +878,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             list_printers,
+            repair_print_system,
+            set_default_printer,
             print_pdf,
             get_print_job_state
         ])
